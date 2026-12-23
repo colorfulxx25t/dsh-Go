@@ -116,13 +116,21 @@ final class IOSPhoneCoreActions {
 
       if plan.method == .apps {
         let apps = try await applications(execution, current: live)
-        let query = (plan.parameters["query"] as? String)?.lowercased()
+        let rawQuery = (plan.parameters["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = rawQuery.flatMap { $0.isEmpty ? nil : $0.lowercased() }
         let lines = apps.compactMap { item -> String? in
           let name = item["name"]!, id = item["id"]!
           if let query, !name.lowercased().contains(query), !id.lowercased().contains(query) { return nil }
           return "\(name) · \(id)"
         }.sorted()
-        let text = lines.isEmpty ? "没有找到匹配的可启动应用。" : lines.joined(separator: "\n")
+        let text: String
+        if !lines.isEmpty {
+          text = lines.joined(separator: "\n")
+        } else if let rawQuery, !rawQuery.isEmpty, !apps.isEmpty {
+          text = "没有找到名称或包名直接包含「\(rawQuery)」的应用（CoreDevice 常返回英文应用名，如 Meituan、WeChat、Alipay）。请改用英文关键词或不带 query 调用 apps 查看全部已装应用。"
+        } else {
+          text = "没有找到匹配的可启动应用。"
+        }
         guard text.utf8.count <= 240 * 1024 else { throw IOSPhoneScreenError.limit }
         return .success(text)
       }
@@ -150,7 +158,10 @@ final class IOSPhoneCoreActions {
           // immediately instead of guessing names.
           let needle = wanted.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
           let near = listed.filter { ($0["name"] ?? "").lowercased().contains(needle) }
-          let pool = near.isEmpty ? Array(listed.prefix(40)) : Array(near.prefix(20))
+          let sortedListed = listed.sorted {
+            ($0["name"] ?? "").localizedCaseInsensitiveCompare($1["name"] ?? "") == .orderedAscending
+          }
+          let pool = near.isEmpty ? Array(sortedListed.prefix(200)) : Array(near.prefix(20))
           let sample = pool.compactMap { item -> String? in
             guard let name = item["name"], let id = item["id"] else { return nil }
             return "\(name) = \(id)"
@@ -458,10 +469,9 @@ final class IOSPhoneCoreActions {
   }
 
   private func applications(_ execution: Execution, current: @escaping () -> Bool) async throws -> [[String: String]] {
-    // Fast path first: the same private workspace that already activates apps can
-    // enumerate them straight from memory, with localised names. No RSD round
-    // trip, no CoreDevice metadata scan, no 35 s budget to blow.
-    if let local = Self.workspaceApplications(), !local.isEmpty { return local }
+    // Query CoreDevice first: inside an iOS 26/27 app sandbox,
+    // LSApplicationWorkspace.allInstalledApplications only returns
+    // developer/enterprise-provisioned apps and hides all App Store apps.
     let reply = try await send(["op": "apps"], execution, current: current)
     guard reply.metadata.kind == "apps", let data = reply.bytes, data.count <= 1024 * 1024,
       let value = try? JSONDecoder().decode([String: [[String: String]]].self, from: data),
@@ -474,10 +484,19 @@ final class IOSPhoneCoreActions {
     // be a known system bundle — one unknown third-party app made the whole list
     // unparseable (ERR_PHONE_CORE_PROTOCOL), which is why `apps` never worked.
     // Only structurally unusable entries are dropped now.
-    let usable = apps.filter { item in
+    var usable = apps.filter { item in
       guard let name = item["name"], !name.isEmpty, name.utf8.count <= 512,
         let id = item["id"], !id.isEmpty, id.utf8.count <= 255 else { return false }
       return true
+    }
+    // Merge any sandbox-visible workspace entries missing from CoreDevice
+    // without ever letting the truncated workspace list shadow CoreDevice.
+    if let local = Self.workspaceApplications(), !local.isEmpty {
+      var seen = Set(usable.compactMap { $0["id"] })
+      for item in local {
+        guard let id = item["id"], seen.insert(id).inserted else { continue }
+        usable.append(item)
+      }
     }
     return usable
   }
