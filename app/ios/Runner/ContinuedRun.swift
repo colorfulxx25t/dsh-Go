@@ -48,6 +48,15 @@ final class ContinuedRun {
   }
 
   private func submit() {
+    // Silent-audio protection keeps the turn alive through an audio session lease
+    // instead. Submitting a BGContinuedProcessingTask on top of it puts the
+    // system "DSH Go is working" card and its Dynamic Island spinner on screen
+    // even after the user minimises the app, which is exactly what that setting
+    // exists to avoid, so skip it. With the setting off, behaviour is upstream's.
+    if UserDefaults.standard.bool(forKey: "dsh.backgroundProtection.audioEnabled") {
+      trace("skipped-audio-protection")
+      return
+    }
     guard #available(iOS 26.0, *), !spent, task == nil, submitted == nil,
       UIApplication.shared.applicationState != .background
     else { return }

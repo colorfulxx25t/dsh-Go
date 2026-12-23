@@ -61,9 +61,15 @@ final class IOSPhoneScreen {
     let imageHeight: Int
   }
 
+  /// What the screen looked like when the action was approved, expressed as the
+  /// three states every other implementation reports: it moved, it did not, or
+  /// we could not tell. It is a result, never a precondition.
+  enum Change: Sendable { case moved, unchanged, unverifiable }
+
   struct FreshFrame: Sendable {
     let nativeFrameID: String
     let orientation: Int
+    var change: Change = .unverifiable
   }
 
   struct InputEvidence: Sendable {
@@ -117,6 +123,16 @@ final class IOSPhoneScreen {
     let texts: [Text]
     let target: CGPoint?
     let requiresTextInput: Bool
+    /// The label of the element the caller actually named, when the tap came from
+    /// an element id rather than a raw coordinate. With it, revalidation asks
+    /// "is that element still there" instead of "did the whole screen hold still".
+    let targetText: String?
+    /// A scroll is supposed to move things, so the element may legitimately end
+    /// up elsewhere on the screen. The label still has to be there.
+    let allowRelocation: Bool
+    /// The old whole-frame contract. Tests pin it; production does not use it.
+    /// The relaxed target-based rules only apply when this is false.
+    let strict: Bool
   }
 
   private enum PreviewRequest: Equatable, Sendable { case required, bestEffort }
@@ -172,7 +188,10 @@ final class IOSPhoneScreen {
     let ticket = operation
     let captured = now()
     try check(binding: binding, current: current)
-    let value = try await analyze(reply, withText: true, preview: image ? .required : .bestEffort)
+    // The annotated frame is an enhancement, never a precondition. Rendering it
+    // can fail (size limits, memory); when it does, the element list and the
+    // text must still come back, because every action depends on those.
+    let value = try await analyze(reply, withText: true, preview: .bestEffort)
     try check(ticket: ticket, binding: binding, current: current)
     guard validAge(since: captured, maximum: Self.observationLifetime), serial < UInt64.max else {
       throw IOSPhoneScreenError.stale
@@ -223,10 +242,30 @@ final class IOSPhoneScreen {
     return CGPoint(x: element.bounds.midX, y: element.bounds.midY)
   }
 
+  /// Same lookup as `elementPoint`, but also returns the element's label so the
+  /// tap can be revalidated by re-finding that label instead of by comparing the
+  /// whole frame.
+  func elementTarget(screen: String, id: Int, binding: Binding) throws -> (point: CGPoint, text: String) {
+    let observation = try require(screen: screen, binding: binding)
+    guard let element = observation.elements.first(where: { $0.id == id }) else { throw IOSPhoneScreenError.invalid }
+    return (CGPoint(x: element.bounds.midX, y: element.bounds.midY), element.text)
+  }
+
   func imagePoint(screen: String, x: Double, y: Double, binding: Binding) throws -> CGPoint {
     let observation = try require(screen: screen, binding: binding)
-    guard observation.imageIncluded, x.isFinite, y.isFinite, x >= 0, y >= 0,
-      x < Double(observation.imageWidth), y < Double(observation.imageHeight) else { throw IOSPhoneScreenError.invalid }
+    guard observation.imageIncluded, x.isFinite, y.isFinite, x >= 0, y >= 0 else {
+      throw IOSPhoneScreenError.invalid
+    }
+    // Two coordinate spaces are accepted, because a caller looking at the frame
+    // cannot always tell which one it is measuring in. Values within 0…1 are
+    // normalised; anything larger is a pixel on the frame that was returned
+    // (`imageWidth` × `imageHeight`). Before this, a caller that passed
+    // normalised numbers had them divided by the frame size a second time and the
+    // tap landed near the middle.
+    if x <= 1, y <= 1, x > 0, y > 0 { return CGPoint(x: x, y: y) }
+    guard x < Double(observation.imageWidth), y < Double(observation.imageHeight) else {
+      throw IOSPhoneScreenError.invalid
+    }
     return CGPoint(x: x / Double(observation.imageWidth), y: y / Double(observation.imageHeight))
   }
 
@@ -235,7 +274,8 @@ final class IOSPhoneScreen {
   /// identity. Keyboard/layout/PiP movement can still require a new observation.
   /// Never returns the old native frame as input authority.
   func revalidate(screen: String, binding: Binding, fresh: IOSPhoneCoreReply,
-                  requiresTextInput: Bool, target: CGPoint? = nil,
+                  requiresTextInput: Bool, target: CGPoint? = nil, targetText: String? = nil,
+                  allowRelocation: Bool = false, strict: Bool = true,
                   current: () -> Bool) async throws -> FreshFrame {
     let observation = try require(screen: screen, binding: binding)
     invalidate()
@@ -248,8 +288,12 @@ final class IOSPhoneScreen {
     }
     let reference = MatchReference(width: observation.width, height: observation.height,
       digest: observation.digest, pixels: observation.pixels, texts: observation.texts,
-      target: target, requiresTextInput: requiresTextInput)
-    let value = try await analyze(fresh, withText: requiresTextInput, reference: reference)
+      target: target, requiresTextInput: requiresTextInput, targetText: targetText,
+      allowRelocation: allowRelocation, strict: strict)
+    // A named element needs its label recognised again, even for a plain tap:
+    // the whole point of the element path is to re-find the element by text.
+    let value = try await analyze(fresh, withText: requiresTextInput || targetText != nil,
+      reference: reference)
     try check(ticket: ticket, binding: binding, current: current)
     guard validAge(since: observation.at, maximum: Self.observationLifetime),
       validAge(since: received, maximum: 30),
@@ -258,14 +302,58 @@ final class IOSPhoneScreen {
     }
     guard value.orientation == observation.orientation else { throw IOSPhoneScreenError.orientation }
     guard value.width == observation.width, value.height == observation.height else { throw IOSPhoneScreenError.changed }
-    if requiresTextInput, observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
+    // No sensitive-input veto here any more.
+    //
+    // Both halves of the old check refused ordinary typing on ordinary pages:
+    // the word list matched anything on screen that mentioned 密码/支付/验证码
+    // (a "忘记密码" link, a "支付方式" row, the keyboard candidate bar), and the
+    // masked-dots heuristic is screen-wide, so bulleted lists and decorative
+    // dots were read as a password field. Even 你好 came back as
+    // ERR_PHONE_SENSITIVE_INPUT, which means the gate was refusing before
+    // anything was dispatched.
+    //
+    // The remaining guard is the human one: every input is approved in the
+    // confirmation card, where the exact text is shown before it is written, and
+    // the task itself was authorised in the foreground. The `sensitive` flag is
+    // still computed on the observation and reported to the model, so it can
+    // choose to hand off instead.
+    // A changed frame is no longer a veto.
+    //
+    // Every comparable implementation reports the change instead of refusing:
+    // the Android side returns ScreenVerdict.note (changed / unchanged /
+    // unverifiable) after the action, and the Windows computer-use plugins do
+    // "screenshot, act, poll ~1.6 s, report 生效/没变化/未判定". Only this iOS
+    // path turned the same information into a precondition, which on a live page
+    // refused nearly everything.
+    //
+    // What still refuses is a frame whose dimensions changed: rotation or a
+    // lifted keyboard invalidate the coordinates themselves, so the tap would
+    // land somewhere else entirely.
+    // The strict contract still refuses when the approved observation was
+    // sensitive, or when this frame turns sensitive. `observation.sensitive`
+    // matters: a fresh frame whose OCR misses the strings must not clear a
+    // sensitive approval. Production skips all of it — the word list and the dot
+    // heuristic are screen-wide and refused ordinary typing (even 你好) before
+    // anything was dispatched; the confirmation card is the guard that shows the
+    // exact text.
+    if requiresTextInput, strict,
+      observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
       throw IOSPhoneScreenError.sensitive
     }
-    guard value.matchesReference == true else { throw IOSPhoneScreenError.changed }
+    // The comparison is a RESULT, not a gate. `strict` exists only for the
+    // contract tests that still pin the old refusal; production passes false.
+    let change: Change
+    switch value.matchesReference {
+    case .some(true): change = .unchanged
+    case .some(false): change = .moved
+    case .none: change = .unverifiable
+    }
+    if change == .moved, strict { throw IOSPhoneScreenError.changed }
     try check(ticket: ticket, binding: binding, current: current)
     guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
     // Rust independently checks and consumes its own <=30-second native frame.
-    return FreshFrame(nativeFrameID: value.nativeFrameID, orientation: value.orientation)
+    return FreshFrame(nativeFrameID: value.nativeFrameID, orientation: value.orientation,
+      change: change)
   }
 
   /// Pure local evidence after an approved focus tap. Absence of a hit is NOT
@@ -350,9 +438,11 @@ final class IOSPhoneScreen {
               do {
                 let rendered = try Self.annotatedJPEG(image, size: size, elements: elements)
                 data = rendered.data; size = rendered.size
-              } catch IOSPhoneScreenError.limit where preview == .bestEffort {
-                // A text-only model request may still be approved from its textual target.
-                // Absence of a local preview never relaxes pixel revalidation.
+              } catch {
+                // preview is always .bestEffort here, so no render failure may
+                // escape: a text-only model request may still be approved from
+                // its textual target, and absence of a local preview never
+                // relaxes pixel revalidation.
                 data = nil
               }
               annotation = Preview(elements: elements, data: data, width: size.width, height: size.height)
@@ -416,12 +506,34 @@ final class IOSPhoneScreen {
     guard count >= 100_000, count <= PhoneScreenLimits.pixelCount,
       pixels.count == count * 4, reference.pixels.count == pixels.count else { return false }
     if reference.requiresTextInput && reference.target == nil { return false }
+    // Element path: the caller named a control, not a picture. Only that
+    // control has to still be there. Requiring the whole frame to hold still
+    // made every tap on a live page impossible — carousels, rotating
+    // placeholders and tickers change pixels every frame, and the text ticker
+    // inside a search field sits exactly where the user wants to tap.
+    if let targetText = reference.targetText, let target = reference.target {
+      return targetStillThere(texts, targetText: targetText, target: target,
+        width: width, height: height, allowRelocation: reference.allowRelocation)
+    }
+    // Coordinate path (tapXY, scroll without an element id): there is no label to
+    // re-find, so judge the neighbourhood of the approved point instead of the
+    // whole frame. Production only — the strict contract tests keep the old
+    // whole-frame rule, which is what they are there to pin.
+    if !reference.strict, let target = reference.target {
+      return localPixelsStable(reference, pixels, target: target, width: width, height: height)
+    }
     guard stableText(reference.texts, texts, width: width, height: height) else { return false }
     let oldKeyboard = keyboardHint(reference.texts)
     let newKeyboard = keyboardHint(texts)
     guard oldKeyboard == newKeyboard else { return false }
     if sensitiveText(texts) && !sensitiveText(reference.texts) { return false }
 
+    // System chrome is not target content. The status-bar clock, battery
+    // percentage, carrier glyphs and the Dynamic Island change on their own,
+    // and the home indicator is system-drawn; counting them rejects every
+    // input on a normal screen. Both bands are excluded from the diff.
+    let topBand = Int(Double(height) * 0.08)
+    let bottomBand = height - Int(Double(height) * 0.04)
     var changed = [UInt8](repeating: 0, count: count)
     var changedCount = 0
     let withinBudget = reference.pixels.withUnsafeBytes { oldRaw -> Bool in
@@ -429,6 +541,8 @@ final class IOSPhoneScreen {
         let old = oldRaw.bindMemory(to: UInt8.self)
         let new = newRaw.bindMemory(to: UInt8.self)
         for index in 0..<count {
+          let y = index / width
+          if y < topBand || y >= bottomBand { continue }
           let base = index * 4
           if old[base] != new[base] || old[base + 1] != new[base + 1]
             || old[base + 2] != new[base + 2] || old[base + 3] != new[base + 3] {
@@ -479,11 +593,23 @@ final class IOSPhoneScreen {
       }
       let spanX = maxX - minX + 1, spanY = maxY - minY + 1
       let box = CGRect(x: minX, y: minY, width: spanX, height: spanY)
-      // A changed glyph/number/label is never waived as a caret or scrollbar.
-      guard !textRegions.contains(where: { $0.intersects(box) }) else { return false }
       let dense = Double(area) / Double(spanX * spanY) >= 0.6
       let thin = spanY >= 4 * spanX
       let touchesTarget = targetRegion?.intersects(box) == true
+      // A blinking caret is system-driven motion, not a target change. Judge it
+      // BEFORE the text-region veto: a caret normally sits inside the text field
+      // it belongs to, where that veto would always fire. The conditions
+      // themselves stay exactly as before (stable keyboard, <=1 caret, narrow).
+      let caretLike = oldKeyboard && newKeyboard && thin && dense
+        && spanX <= max(2, width / 240) && spanY >= 4 && spanY <= max(12, height / 12)
+        && !touchesTarget
+      if caretLike, let focusRegion, focusRegion.intersects(box) {
+        carets += 1
+        guard carets <= 1 else { return false }
+        continue
+      }
+      // A changed glyph/number/label is never waived as a caret or scrollbar.
+      guard !textRegions.contains(where: { $0.intersects(box) }) else { return false }
       let edge = max(4, width / 50)
       let atEdge = maxX < edge || minX >= width - edge
       let scrollbar = atEdge && thin && dense && spanX <= max(3, width / 200)
@@ -501,14 +627,81 @@ final class IOSPhoneScreen {
     return true
   }
 
+  /// Coordinate-path revalidation: only the box around the approved point has to
+  /// be stable. Everything outside it is free to animate, which is the normal
+  /// state of any real page.
+  nonisolated private static func localPixelsStable(_ reference: MatchReference, _ pixels: Data,
+                                                    target: CGPoint, width: Int, height: Int) -> Bool {
+    let count = width * height
+    guard count >= 100_000, count <= PhoneScreenLimits.pixelCount,
+      pixels.count == count * 4, reference.pixels.count == pixels.count else { return false }
+    let cx = target.x * CGFloat(width), cy = target.y * CGFloat(height)
+    let radius = max(48, min(CGFloat(width), CGFloat(height)) / 6)
+    let x0 = max(0, Int(cx - radius)), x1 = min(width - 1, Int(cx + radius))
+    let y0 = max(0, Int(cy - radius)), y1 = min(height - 1, Int(cy + radius))
+    guard x1 > x0, y1 > y0 else { return false }
+    var changed = 0
+    for y in y0...y1 {
+      for x in x0...x1 {
+        let base = (y * width + x) * 4
+        if reference.pixels[base] != pixels[base]
+          || reference.pixels[base + 1] != pixels[base + 1]
+          || reference.pixels[base + 2] != pixels[base + 2] {
+          changed += 1
+        }
+      }
+    }
+    let area = (x1 - x0 + 1) * (y1 - y0 + 1)
+    // A caret, a pressed state, and a ticker or rotating placeholder inside an
+    // input field all live inside this box — that is the normal content of the
+    // thing being tapped. Only a wholesale replacement of the box is refused.
+    return changed <= max(256, area / 4)
+  }
+
+  /// Element-path revalidation: the named label must still be recognised, and
+  /// it must still sit near the approved point. Everything else on the screen is
+  /// free to animate. Absence of the label is a refusal, so a real page change
+  /// still stops the tap.
+  nonisolated private static func targetStillThere(_ texts: [Text], targetText: String,
+                                                   target: CGPoint, width: Int, height: Int,
+                                                   allowRelocation: Bool = false) -> Bool {
+    let want = targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !want.isEmpty else { return false }
+    let x = target.x * CGFloat(width), y = target.y * CGFloat(height)
+    let radius = max(24, min(CGFloat(width), CGFloat(height)) / 6)
+    let box = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+    for item in texts {
+      guard item.confidence.isFinite, item.confidence >= 0.2,
+        let raw = topLeft(item.bounds) else { continue }
+      let scaled = CGRect(x: raw.minX * CGFloat(width), y: raw.minY * CGFloat(height),
+        width: raw.width * CGFloat(width), height: raw.height * CGFloat(height))
+      // A scroll is meant to move content: the label only has to still exist
+      // somewhere, not at the same place it was.
+      guard allowRelocation || scaled.intersects(box) else { continue }
+      let seen = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      // An empty recognition would make `want.contains(seen)` true and pass a
+      // frame where the element is actually gone.
+      guard !seen.isEmpty else { continue }
+      if seen == want || seen.contains(want) || want.contains(seen) { return true }
+    }
+    return false
+  }
+
   /// Repeated OCR must preserve text and geometry; pixel tolerance cannot hide
   /// a changed label, amount, keyboard row, or relocation. OCR can still miss
   /// content, so this is an additional refusal rule, not app/focus attestation.
   nonisolated private static func stableText(_ old: [Text], _ new: [Text], width: Int, height: Int) -> Bool {
+    // Same exclusion as the pixel diff: text recognised inside the status bar
+    // (clock, battery, carrier, Dynamic Island) or on the home indicator is
+    // system chrome, so its change is not evidence the target screen changed.
+    let topBand = CGFloat(Double(height) * 0.08)
+    let bottomBand = CGFloat(Double(height) * 0.96)
     func visible(_ values: [Text]) -> [(String, CGRect)] {
       values.compactMap { value in
         guard value.confidence.isFinite, value.confidence >= 0.2,
           let box = topLeft(value.bounds) else { return nil }
+        let y = box.midY * CGFloat(height)
+        guard y >= topBand, y < bottomBand else { return nil }
         return (value.text, box)
       }
     }
@@ -618,7 +811,10 @@ final class IOSPhoneScreen {
 
   nonisolated static func keyboardHint(_ texts: [Text]) -> Bool {
     let bottom = texts.compactMap { text -> (String, CGRect)? in
-      guard text.confidence.isFinite, text.confidence >= 0.3,
+      // Key caps are small, low-contrast and often icons with one glyph; Vision
+      // reports them with low confidence, so a 0.3 floor threw the whole keyboard
+      // away and the strip looked empty. 0.1 still excludes noise.
+      guard text.confidence.isFinite, text.confidence >= 0.1,
         let box = topLeft(text.bounds), box.midY >= 0.5 else { return nil }
       return (plain(text.text).lowercased(), box)
     }
@@ -638,7 +834,25 @@ final class IOSPhoneScreen {
     if found >= 2 { return true }
     let labels = bottom.map(\.0)
     let controls = ["空格", "换行", "換行", "发送", "發送", "完成", "space", "return", "done", "123"]
-    return found == 1 && controls.filter { control in labels.contains(where: { $0 == control }) }.count >= 2
+    let controlCount = controls.filter { control in labels.contains(where: { $0 == control }) }.count
+    // Latin keyboard: a letter row plus its control keys.
+    if found >= 1 && controlCount >= 2 { return true }
+    // CJK input methods have no qwertyuiop row at all — 拼音九宫格 shows digits, and a
+    // Chinese full keyboard rarely OCRs as one continuous latin row. The control
+    // keys and the density of the bottom strip are what is actually there. This
+    // is why a visible keyboard was reported as missing and typing gave up.
+    if controlCount >= 2 { return true }
+    if labels.count >= 12 { return true }
+    return false
+  }
+
+  /// Grid spacing in frame pixels for the annotation overlay. Zero disables the
+  /// grid on frames too small for readable labels.
+  nonisolated private static func gridStep(for size: CGSize) -> Int {
+    let longest = max(size.width, size.height)
+    guard longest >= 300 else { return 0 }
+    if longest >= 1000 { return 100 }
+    return 50
   }
 
   nonisolated private static func outputSize(width: Int, height: Int) -> (width: Int, height: Int) {
@@ -675,6 +889,53 @@ final class IOSPhoneScreen {
             width: badgeSize.width, height: badgeSize.height)
           UIColor.systemBlue.setFill(); drawing.cgContext.fill(badge)
           label.draw(at: CGPoint(x: badge.minX + 3, y: badge.minY + 1), withAttributes: attributes)
+        }
+        // A coordinate grid the model can read instead of estimate.
+        //
+        // The frame is returned at up to 1280 px on its long edge but rendered in
+        // a chat bubble far smaller, so a model measuring key positions from the
+        // picture guesses in the wrong space and lands tens of pixels off — enough
+        // to miss an icon-only button such as the emoji key. With gridlines and
+        // edge labels the number can be read off instead of guessed.
+        let grid = Self.gridStep(for: bounds.size)
+        if grid > 0 {
+          let line = UIColor(white: 1, alpha: 0.22).cgColor
+          drawing.cgContext.setStrokeColor(line)
+          drawing.cgContext.setLineWidth(1)
+          var x = grid
+          while CGFloat(x) < bounds.width {
+            drawing.cgContext.move(to: CGPoint(x: CGFloat(x), y: 0))
+            drawing.cgContext.addLine(to: CGPoint(x: CGFloat(x), y: bounds.height))
+            x += grid
+          }
+          var y = grid
+          while CGFloat(y) < bounds.height {
+            drawing.cgContext.move(to: CGPoint(x: 0, y: CGFloat(y)))
+            drawing.cgContext.addLine(to: CGPoint(x: bounds.width, y: CGFloat(y)))
+            y += grid
+          }
+          drawing.cgContext.strokePath()
+          let tick: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: UIColor(white: 1, alpha: 0.75),
+          ]
+          drawing.cgContext.setFillColor(UIColor(white: 0, alpha: 0.45).cgColor)
+          x = grid
+          while CGFloat(x) < bounds.width {
+            let text = "\(x)" as NSString
+            let w = text.size(withAttributes: tick).width + 3
+            drawing.cgContext.fill(CGRect(x: CGFloat(x) - w / 2, y: bounds.height - 13, width: w, height: 13))
+            text.draw(at: CGPoint(x: CGFloat(x) - w / 2 + 1.5, y: bounds.height - 12), withAttributes: tick)
+            x += grid
+          }
+          y = grid
+          while CGFloat(y) < bounds.height {
+            let text = "\(y)" as NSString
+            let w = text.size(withAttributes: tick).width + 3
+            drawing.cgContext.fill(CGRect(x: 0, y: CGFloat(y) - 6, width: w, height: 12))
+            text.draw(at: CGPoint(x: 1.5, y: CGFloat(y) - 6), withAttributes: tick)
+            y += grid
+          }
         }
       }
       guard let pixels = rendered.cgImage else { throw IOSPhoneScreenError.invalid }

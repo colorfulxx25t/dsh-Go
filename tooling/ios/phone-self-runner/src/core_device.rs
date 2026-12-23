@@ -775,7 +775,12 @@ impl Session {
             Input::Launch { bundle_id } => {
                 self.frame = None;
                 let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-                acted.store(true, Ordering::Release);
+                // Launching is idempotent: asking twice for the same bundle has
+                // no additional effect. Marking it as "may have acted" made a
+                // failed launch set `acted`, and the error path retires the whole
+                // run when that flag is set (see the Err arm below) — so one
+                // unsuccessful `open` destroyed the tunnel for every later call.
+                // Media start still arms the flag (media.rs:272); launch does not.
                 let result = client.launch_application(bundle_id.as_str(), &[], false, false, None, None, None).await.map_err(|_| SERVICE)?;
                 if result.pid == 0 { return Err(PROTOCOL); }
                 let mut payload = Payload::dispatched();
@@ -893,7 +898,11 @@ impl Session {
     }
     async fn apps(&mut self) -> Result<Payload, Failure> {
         let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-        let apps = client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?;
+        // default_apps=false on purpose: enumerating every system app made this
+        // call take longer than the 35 s request budget, so `apps` never
+        // answered. System apps do not need to be listed — their names come from
+        // the built-in catalog — and user-installed apps are the removable ones.
+        let apps = client.list_apps(false, true, false, false, false).await.map_err(|_| SERVICE)?;
         let bytes = application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?;
         Ok(Payload::read("apps", "application/json", bytes))
     }

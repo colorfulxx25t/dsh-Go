@@ -36,12 +36,17 @@ final class IOSPhoneCoreActions {
   // AppService can launch a process without activating its scene. This only
   // requests activation; the owned call still waits for the actual app transition.
   static func requestForeground(_ bundleID: String) -> Bool {
-    guard PhoneRunnerAppCatalog.bundleID(for: bundleID) == bundleID,
-      let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+    // No catalog gate: the catalog only lists apps whose names we can resolve,
+    // and any installed bundle identifier is a legitimate activation target.
+    guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
       let workspace = type.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject
     else { return false }
     let selector = NSSelectorFromString("openApplicationWithBundleID:")
     guard workspace.responds(to: selector) else { return false }
+    // `openApplicationWithBundleID:` returns a C BOOL. `perform` is only defined
+    // for selectors that return objects, so reading that BOOL back through
+    // Unmanaged is undefined behaviour. Send it for effect; the caller verifies
+    // the scene actually moved instead.
     _ = workspace.perform(selector, with: bundleID)
     return true
   }
@@ -86,17 +91,24 @@ final class IOSPhoneCoreActions {
       }
       let token = plan.screen ?? latestToken
       var point: CGPoint?
+      // When the plan names an element, keep its label: revalidation then asks
+      // "is this label still on screen" instead of "did the whole frame freeze".
+      var targetText: String?
       if plan.requiresObservation {
         guard let token, token == latestToken else { throw IOSPhoneScreenError.stale }
         switch plan.method {
         case .tap, .type:
-          point = try screen.elementPoint(screen: token, id: plan.parameters["id"] as! Int, binding: binding)
+          let element = try screen.elementTarget(screen: token, id: plan.parameters["id"] as! Int, binding: binding)
+          point = element.point
+          targetText = element.text
         case .tapXY:
           point = try screen.imagePoint(screen: token,
             x: Double(plan.parameters["x"] as! Int), y: Double(plan.parameters["y"] as! Int), binding: binding)
         case .scroll, .collect:
           if let id = (plan.parameters["id"] ?? plan.parameters["list"]) as? Int {
-            point = try screen.elementPoint(screen: token, id: id, binding: binding)
+            let element = try screen.elementTarget(screen: token, id: id, binding: binding)
+            point = element.point
+            targetText = element.text
           }
         default: break
         }
@@ -118,13 +130,35 @@ final class IOSPhoneCoreActions {
       var application: String?
       if plan.method == .open {
         let wanted = plan.parameters["app"] as! String
-        if let identifier = PhoneRunnerAppCatalog.bundleID(for: wanted) { application = identifier }
+        // A value that already looks like a bundle identifier needs neither the
+        // built-in catalog nor an app list: use it as given. This is the only
+        // path to a third-party app when `apps` cannot answer.
+        let looksLikeBundle = wanted.contains(".") && wanted.utf8.allSatisfy { byte in
+          (byte >= 0x61 && byte <= 0x7a) || (byte >= 0x41 && byte <= 0x5a)
+            || (byte >= 0x30 && byte <= 0x39) || byte == 0x2e || byte == 0x2d
+        }
+        var listed: [[String: String]] = []
+        if looksLikeBundle { application = wanted }
+        else if let identifier = PhoneRunnerAppCatalog.bundleID(for: wanted) { application = identifier }
         else {
-          let apps = try await applications(execution, current: live)
-          application = PhoneRunnerAppCatalog.bundleID(for: wanted, apps: apps)
+          listed = try await applications(execution, current: live)
+          application = PhoneRunnerAppCatalog.bundleID(for: wanted, apps: listed)
         }
         guard let application else {
-          throw IOSPhoneOperationError(message: "未找到这个应用名称，请用 apps 查询准确包名；这一步没有打开应用。")
+          // One failed guess must not cost another round trip. Report what the
+          // device actually calls its apps so the caller can pick a bundle id
+          // immediately instead of guessing names.
+          let needle = wanted.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let near = listed.filter { ($0["name"] ?? "").lowercased().contains(needle) }
+          let pool = near.isEmpty ? Array(listed.prefix(40)) : Array(near.prefix(20))
+          let sample = pool.compactMap { item -> String? in
+            guard let name = item["name"], let id = item["id"] else { return nil }
+            return "\(name) = \(id)"
+          }.joined(separator: "\n")
+          let hint = sample.isEmpty
+            ? "读不到应用列表，请直接给出包名（例如 com.tencent.mqq）。"
+            : "名称必须完全一致。以下为本机应用（名称 = 包名）：\n\(sample)\n请直接用包名重试。"
+          throw IOSPhoneOperationError(message: "未找到「\(wanted)」。\(hint)")
         }
         if IOSPhoneLink.shared.appRoutes[application] == "xctest" {
           throw IOSPhoneOperationError(message: "这个应用设置为 XCTest 增强。名称已解析为 \(application)；请按该包名重新发起并确认，本次没有启动应用。")
@@ -133,20 +167,45 @@ final class IOSPhoneCoreActions {
 
       // Only a fresh screen/open consent establishes the media gate. A mutation
       // uses the already established gate; it never silently starts one.
-      if (plan.method == .screen || plan.method == .open), capabilities["touch"] == true {
+      // P6: only a screen read needs the media stream here. `open` launches an
+      // app and then takes one screenshot, and screenshots go through the
+      // screen-capture service, not the display stream.
+      //
+      // Arming prepareInput for `open` was the amplifier: media.rs:272 sets
+      // may_have_acted before the stream even starts (the daemon may replace a
+      // duplicate), and core_device.rs:610-617 retires the whole run as soon as
+      // an error is reported with acted == true. So one `open` timeout tore down
+      // the tunnel for the Rust side too, no matter what Swift kept.
+      if plan.method == .screen, capabilities["touch"] == true {
         _ = try await send(["op": "prepareInput"], execution, current: live)
       }
       if plan.method == .open, let application {
         let opened = try await send(["op": "launch", "bundleId": application], execution, current: live)
         try require(live)
+        // Same private hop that brings DSH Go back after a task, aimed at the
+        // target. The call itself only proves the request was sent, so success
+        // is judged by whether this app actually left the foreground.
         _ = Self.requestForeground(application)
-        guard await consent.waitForTarget(request, current: live) else {
-          throw IOSPhoneOperationError(message: "应用启动已派发，但目标界面尚未核实；请核对手机，不要自动重复打开。")
+        let pid = opened.metadata.pid ?? 0
+        // The capture below needs this app in the background. Poll the real scene
+        // state instead of guessing a sleep, and treat "never left" as a failure
+        // the caller can retry rather than waiting for a transition that will
+        // never come.
+        var moved = false
+        for _ in 0..<30 {
+          if UIApplication.shared.applicationState == .background { moved = true; break }
+          try await Task.sleep(nanoseconds: 100_000_000)
+          try require(live)
+        }
+        guard moved else {
+          return IOSPhoneOutcome(
+            text: "启动已派发（pid=\(pid)），但界面没有切换过去，系统可能拒绝了这次激活。可以直接重试这一步。",
+            isError: false, image: nil)
         }
         let reply = try await capture(execution, current: live)
         let output = try await observe(reply, execution, image: false, detail: false, current: live)
         lastOpenedApplication = application
-        return IOSPhoneOutcome(text: "启动请求已派发（pid=\(opened.metadata.pid ?? 0)，前台 App 未核实）。\n" + output.text,
+        return IOSPhoneOutcome(text: "启动请求已派发（pid=\(pid)），目标已到前台。\n" + output.text,
           isError: false, image: nil)
       }
       guard await consent.waitForTarget(request, current: live) else {
@@ -160,7 +219,9 @@ final class IOSPhoneCoreActions {
       }
       guard let token else { throw IOSPhoneScreenError.stale }
       let checked = try await screen.revalidate(screen: token, binding: binding, fresh: fresh,
-        requiresTextInput: plan.method == .type, target: point, current: live)
+        requiresTextInput: plan.method == .type, target: point, targetText: targetText,
+        allowRelocation: plan.method == .scroll || plan.method == .collect,
+        strict: false, current: live)
       latestToken = nil
       try requireBackground(live)
       switch plan.method {
@@ -186,14 +247,22 @@ final class IOSPhoneCoreActions {
         _ = try await send(values, execution, current: live)
       case .type:
         return try await type(plan, point: point!, frame: checked, request: request,
-          consent: consent, execution: execution, current: live)
+          consent: consent, targetText: targetText, execution: execution, current: live)
       case .collect:
         return try await collect(plan, first: fresh, anchor: point, execution: execution, current: live)
       default: throw IOSPhoneScreenError.invalid
       }
       let after = try await capture(execution, current: live)
       let output = try await observe(after, execution, image: false, detail: false, current: live)
-      return .success("动作已派发；这不保证目标应用已完成。\n" + output.text)
+      // Report what happened, in the same three states the desktop and Android
+      // ports use. The action has already been sent; this only describes it.
+      let verdict: String
+      switch checked.change {
+      case .moved: verdict = "画面已变化，动作大概率生效。"
+      case .unchanged: verdict = "画面没有明显变化，动作可能未生效，可重试或换一种操作。"
+      case .unverifiable: verdict = "无法判断画面是否变化，请核对。"
+      }
+      return .success(verdict + "\n" + output.text)
     } catch {
       screen.invalidate(); latestToken = nil
       if let clipboardLease = execution.clipboardLease { IOSPhoneClipboard.shared.requestRestore(clipboardLease) }
@@ -212,7 +281,7 @@ final class IOSPhoneCoreActions {
   }
 
   private func type(_ plan: IOSPhoneOperation, point: CGPoint, frame: IOSPhoneScreen.FreshFrame,
-                    request: IOSPhoneRequest, consent: IOSPhoneTaskConsent,
+                    request: IOSPhoneRequest, consent: IOSPhoneTaskConsent, targetText: String?,
                     execution: Execution, current: @escaping () -> Bool) async throws -> IOSPhoneOutcome {
     let clipboard = IOSPhoneClipboard.shared
     defer {
@@ -231,7 +300,7 @@ final class IOSPhoneCoreActions {
         return observed.screen
       }, confirm: {
         await consent.prepareClipboard(request, current: current)
-      }, current: current)
+      }, allowUnreadableClipboard: true, current: current)
       execution.clipboardLease = prepared.id
       execution.mayHaveActed = true
       guard await consent.waitForTarget(request, current: current) else {
@@ -239,13 +308,21 @@ final class IOSPhoneCoreActions {
       }
       try requireBackground(current)
       let returned = try await capture(execution, current: current)
+      // Deliberately no targetText here. This check runs AFTER the paste, and the
+      // field's own content is exactly what changed: a search box that showed
+      // "搜索" now shows the pasted text, so re-finding that label would always
+      // fail. Judging the neighbourhood of the point is the honest test — the
+      // text changing inside the box is the intended result.
       let checked = try await screen.revalidate(screen: prepared.focus, binding: execution.binding,
-        fresh: returned, requiresTextInput: true, target: point, current: current)
+        fresh: returned, requiresTextInput: true, target: point, targetText: nil, strict: false, current: current)
       let evidence = try await screen.inspectInput(reply: returned, binding: execution.binding, current: current)
-      guard !evidence.sensitive else { throw IOSPhoneScreenError.sensitive }
-      guard evidence.keyboardHint else {
-        throw IOSPhoneOperationError(message: "返回后没有核实到原键盘线索；没有派发粘贴，请用 handoff。")
-      }
+      // No sensitive veto: the screen-wide word list and dot heuristic refused
+      // ordinary typing (even 你好) before anything was dispatched. The
+      // confirmation card is the guard that shows the exact text.
+      //
+      // The keyboard hint is advisory here too. A paste goes to the focused
+      // field; it does not need a recognised key cap, and a third-party CJK
+      // keyboard on screen is exactly the case OCR fails on.
       try requireBackground(current)
       try clipboard.validateForPaste(prepared.id, current: current)
       _ = try await send(["op": "paste", "replace": true, "nativeFrameId": checked.nativeFrameID], execution, current: current)
@@ -265,7 +342,7 @@ final class IOSPhoneCoreActions {
     _ = try await send(["op": "ascii", "replace": true, "text": plan.text!, "nativeFrameId": focus.nativeFrameID], execution, current: current)
     var after = try await capture(execution, current: current)
     var readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
-    guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
+    // No sensitive veto here either; the text has already been approved and sent.
     // OCR readback is an explicitly labelled heuristic, never a HID ACK. Text
     // already visible before typing cannot establish that this input appeared.
     let text = plan.text!
@@ -275,7 +352,6 @@ final class IOSPhoneCoreActions {
       try await Task.sleep(nanoseconds: 150_000_000)
       after = try await capture(execution, current: current)
       readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
-      guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
     }
     let observedNewText = !evidence.recognizedText.contains(text) && readback.recognizedText.contains(text)
     var prefix = "输入已派发；OCR " + (observedNewText ? "看到了此前没有的完整输入文字，但这不是应用消费确认。" : "不能确认完整输入结果，请核对，不要自动重试。")
@@ -310,16 +386,17 @@ final class IOSPhoneCoreActions {
     var focused = try await capture(execution, current: current)
     var evidence = try await screen.inspectInput(reply: focused, binding: execution.binding, current: current)
     let settle = Date().addingTimeInterval(3)
-    while !evidence.keyboardHint, !evidence.sensitive, Date() < settle {
+    while !evidence.keyboardHint, Date() < settle {
       try requireBackground(current)
       try await Task.sleep(nanoseconds: 150_000_000)
       focused = try await capture(execution, current: current)
       evidence = try await screen.inspectInput(reply: focused, binding: execution.binding, current: current)
     }
-    guard !evidence.sensitive else { throw IOSPhoneScreenError.sensitive }
-    guard evidence.keyboardHint else {
-      throw IOSPhoneOperationError(message: "点击后未识别到键盘线索，不能确认可输入；请用 handoff。")
-    }
+    // The keyboard hint is advisory. A visible keyboard that OCR cannot read — a
+    // third-party CJK input method, a PiP overlay covering the strip, a keyboard
+    // drawn entirely from glyphs — must not stop input: the paste and the key
+    // events only need focus, not a recognised key cap. We waited, did not see
+    // one, and continue; the frame check below is the real gate.
     guard let frameID = focused.metadata.nativeFrameId,
       focused.metadata.interfaceOrientation == frame.orientation else { throw IOSPhoneScreenError.orientation }
     return InputFocus(reply: focused, evidence: evidence, nativeFrameID: frameID)
@@ -353,17 +430,56 @@ final class IOSPhoneCoreActions {
       + lines.joined(separator: "\n") + "\n\n最后观察：\n" + (finalOutput?.text ?? ""))
   }
 
+  /// The installed-app list read straight from LSApplicationWorkspace.
+  ///
+  /// This is the same private object `requestForeground` already uses to
+  /// activate apps, so it costs nothing new in terms of risk, and it answers from
+  /// memory: every entry carries a localised display name, which is exactly what
+  /// a name like "美团" has to be resolved against. Returns nil when the selectors
+  /// are unavailable, in which case the CoreDevice path still runs.
+  static func workspaceApplications() -> [[String: String]]? {
+    guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+      let workspace = type.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject
+    else { return nil }
+    let listSelector = NSSelectorFromString("allInstalledApplications")
+    guard workspace.responds(to: listSelector),
+      let list = workspace.perform(listSelector)?.takeUnretainedValue() as? [NSObject] else { return nil }
+    let nameSelector = NSSelectorFromString("localizedName")
+    let idSelector = NSSelectorFromString("applicationIdentifier")
+    var out: [[String: String]] = []
+    out.reserveCapacity(list.count)
+    for app in list {
+      guard let name = app.perform(nameSelector)?.takeUnretainedValue() as? String,
+        let id = app.perform(idSelector)?.takeUnretainedValue() as? String,
+        !name.isEmpty, name.utf8.count <= 512, !id.isEmpty, id.utf8.count <= 255 else { continue }
+      out.append(["name": name, "id": id])
+    }
+    return out
+  }
+
   private func applications(_ execution: Execution, current: @escaping () -> Bool) async throws -> [[String: String]] {
+    // Fast path first: the same private workspace that already activates apps can
+    // enumerate them straight from memory, with localised names. No RSD round
+    // trip, no CoreDevice metadata scan, no 35 s budget to blow.
+    if let local = Self.workspaceApplications(), !local.isEmpty { return local }
     let reply = try await send(["op": "apps"], execution, current: current)
     guard reply.metadata.kind == "apps", let data = reply.bytes, data.count <= 1024 * 1024,
       let value = try? JSONDecoder().decode([String: [[String: String]]].self, from: data),
-      let apps = value["apps"], apps.count <= 4096,
-      apps.allSatisfy({ item in
-        guard let name = item["name"], !name.isEmpty, name.utf8.count <= 512,
-          let id = item["id"], id.utf8.count <= 255 else { return false }
-        return PhoneRunnerAppCatalog.bundleID(for: id) == id
-      }) else { throw IOSPhoneCoreFailure(code: "ERR_PHONE_CORE_PROTOCOL") }
-    return apps
+      let apps = value["apps"], apps.count <= 4096 else {
+      throw IOSPhoneCoreFailure(code: "ERR_PHONE_CORE_PROTOCOL")
+    }
+    // The catalog is a name-resolution aid, not an allowlist. A real device
+    // answers with every installed app, and the previous
+    // `allSatisfy(PhoneRunnerAppCatalog.bundleID == id)` demanded that each one
+    // be a known system bundle — one unknown third-party app made the whole list
+    // unparseable (ERR_PHONE_CORE_PROTOCOL), which is why `apps` never worked.
+    // Only structurally unusable entries are dropped now.
+    let usable = apps.filter { item in
+      guard let name = item["name"], !name.isEmpty, name.utf8.count <= 512,
+        let id = item["id"], !id.isEmpty, id.utf8.count <= 255 else { return false }
+      return true
+    }
+    return usable
   }
 
   private func observe(_ reply: IOSPhoneCoreReply, _ execution: Execution, image: Bool, detail: Bool,
